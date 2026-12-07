@@ -27,12 +27,14 @@ def generate_submit_file(
     executable,
     accounting_group,
     accounting_group_user,
+    batch_size=25,
     path="submit/short_gen.sub",
 ):
-    """Generates the HTCondor submit file for the data generation jobs."""
+    """Generates the HTCondor submit file for the sequential data generation jobs."""
 
     pwd = Path.cwd().resolve()
     dataset_dir_template = f"{pwd}/$(ARG2)_$(ARG1)"
+    effective_batch_size = min(max(1, batch_size), max(1, samples))
 
     content = f"""executable = {executable}
 
@@ -57,7 +59,7 @@ accounting_group_user = {accounting_group_user}
 
 should_transfer_files = NO
 
-arguments = --num-samples {samples} --snr-prior {snr_dist} --snr-min $(ARG3) --snr-max $(ARG4) --path-name {dataset_dir_template} --batch-size {samples // 2} --seed $(ARG1)
+arguments = --num-samples {samples} --snr-prior {snr_dist} --snr-min $(ARG3) --snr-max $(ARG4) --path-name {dataset_dir_template} --batch-size {effective_batch_size} --job-id $(ARG1)
 
 queue
 """
@@ -201,7 +203,7 @@ def generate_dagman(num_jobs, snr_range, path="submit/workflow.dag"):
     # 1. Define all data generation jobs
     for i, job_name in enumerate(job_names, 1):
         lines.append(f"JOB {job_name} submit/short_gen.sub")
-        lines.append(f'VARS {job_name} ARG1 = "{i}" ARG2 = "data" ARG3 = "{int(snr_list[i-1][0])}" ARG4 = "{int(snr_list[i-1][1])}"')
+        lines.append(f'VARS {job_name} ARG1 = "{i}" ARG2 = "data" ARG3 = "{snr_list[i-1][0]:g}" ARG4 = "{snr_list[i-1][1]:g}"')
         lines.append("")
 
     # 2. Define the dummy synchronization job
@@ -233,19 +235,21 @@ def main():
                         help="Number of jobs to include in the DAGMan file")
     
     # Optional arguments for job resources
-    parser.add_argument("--memory", type=str, default="20G",
-                        help="Memory request for each job (e.g., '8G', '1024M')")
+    parser.add_argument("--memory", type=str, default="8G",
+                        help="Memory request for each sequential job (e.g., '8G', '4096M')")
     parser.add_argument("--disk", type=str, default="20G",
                         help="Disk request for each job (e.g., '40G', '2048M')")
     parser.add_argument("--samples", type=int, default=100,
                         help="Number of samples to generate per job")
-    parser.add_argument("--cpu", type=int, default=5,
-                        help="Number of CPUs to request for each job")
+    parser.add_argument("--batch-size", type=int, default=25,
+                        help="Number of sequential samples per recycled worker subprocess inside each job")
+    parser.add_argument("--cpu", type=int, default=1,
+                        help="Number of CPUs to request for each sequential job")
     parser.add_argument("--snr-dist", type=str, choices=['uniform', 'powerlaw'], default='powerlaw',
                         help='Defines the prior distribution for sampling in SNR. Default is PowerLaw.')
-    parser.add_argument("--snr-min", type=int, default=8,
+    parser.add_argument("--snr-min", type=float, default=8.0,
                         help='Minimum of SNR values to sample from. Default is 8.')
-    parser.add_argument("--snr-max", type=int, default=100,
+    parser.add_argument("--snr-max", type=float, default=100.0,
                         help='Maximum of SNR values to sample from. Default is 100.')
     parser.add_argument("--accounting-group", type=str, default=os.getenv("GWTORCH_ACCOUNTING_GROUP", "iucaa.gw_lens"),
                         help="HTCondor accounting group")
@@ -271,6 +275,7 @@ def main():
         executable=executable,
         accounting_group=args.accounting_group,
         accounting_group_user=args.accounting_group_user,
+        batch_size=args.batch_size,
     )
     generate_merge_sh()
     generate_combine_csv_sh()

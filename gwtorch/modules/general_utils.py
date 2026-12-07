@@ -93,39 +93,46 @@ def save_plot_metadata(data_dict, save_dir, filename):
 def save_csv(path, rows):
     """
     Save a list of dictionaries to a CSV file, appending if the file exists.
-    If appending, adjust 'sample' field values to continue from the last maximum.
+    Preserves explicit integer 'sample' indices when present so CSV rows
+    always match saved '{sample}.npy' files; falls back to sequential
+    indexing from the existing maximum only when 'sample' is absent.
     """
     if not rows:
         return
 
-    file_exists = os.path.exists(path)
-    sample_offset = 0
+    file_exists = os.path.exists(path) and os.path.getsize(path) > 0
+    has_explicit_samples = all(
+        'sample' in r and r['sample'] is not None for r in rows
+    )
 
-    if file_exists:
+    sample_offset = 0
+    if file_exists and not has_explicit_samples:
         with open(path, 'r', newline='') as f:
             reader = csv.DictReader(f)
             try:
                 existing_samples = [
                     int(row['sample'])
                     for row in reader
-                    if 'sample' in row and row['sample'].isdigit()
+                    if 'sample' in row and str(row['sample']).isdigit()
                 ]
                 if existing_samples:
                     sample_offset = max(existing_samples) + 1
             except KeyError:
-                pass  # 'sample' column not found
+                pass
 
-    # Update sample index in new rows + strip *_saved keys
     cleaned_rows = []
     for i, row in enumerate(rows):
-        row = {
+        explicit_sample = row.get('sample')
+        cleaned = {
             k: v for k, v in row.items()
-            if not k.endswith("_saved")  # drop bookkeeping flags
+            if not k.endswith("_saved")
         }
-        row['sample'] = i + sample_offset
-        cleaned_rows.append(row)
+        if explicit_sample is not None:
+            cleaned['sample'] = int(explicit_sample)
+        else:
+            cleaned['sample'] = i + sample_offset
+        cleaned_rows.append(cleaned)
 
-    # Build fieldnames while preserving order
     fieldnames = list(cleaned_rows[0].keys())
     for row in cleaned_rows[1:]:
         for key in row.keys():
@@ -137,6 +144,7 @@ def save_csv(path, rows):
         if not file_exists:
             writer.writeheader()
         writer.writerows(cleaned_rows)
+        f.flush()
 
 
 def save_csv_dag(path, rows):

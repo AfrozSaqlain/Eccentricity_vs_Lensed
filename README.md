@@ -55,11 +55,11 @@ To install the package just run: `bash install.sh`
 
 # 🖥️ Command Line Interface (CLI)
 
-- **`generate_match_dataset_gwtorch --num-samples [int] --num-workers [int] --snr-prior [str] --path-name [str] --batch-size [int] --seed [int]`** : Used to generate qtransform of the waveform samples, by invoking `match_gen.py`. You can set `snr-prior` to be either `powerlaw` or `uniform` upon use case.
+- **`generate_match_dataset_gwtorch --num-samples [int] --snr-prior [str] --snr-min [float] --snr-max [float] --path-name [str] --batch-size [int]`** : Sequentially generates unseeded `float32` Q-transform spectrograms of the waveform samples via `match_gen.py`, recycling a single isolated worker subprocess every `--batch-size` samples (default `25`) to bound RAM usage. You can set `--snr-prior` to either `powerlaw` or `uniform`.
 
-- **`generate_match_dataset_dag_gwtorch --num-samples [int] --num-workers [int] --snr-prior [str] --path-name [str] --batch-size [int] --seed [int] --snr-min [int] --snr-max [int]`**: When `snr-prior` is set to `uniform` and snr ranges are  give, the program generate the samples with SNR distributed uniformly within that range. However, if `snr-prior` is set to `powerlaw`, the SNR ranges provided will be ignored.
+- **`generate_match_dataset_dag_gwtorch --num-samples [int] --job-id [int] --snr-prior [str] --path-name [str] --batch-size [int] --snr-min [float] --snr-max [float]`**: HTCondor slice generator (`--job-id` is used strictly for file index offsets and never seeds RNGs). When `--snr-prior` is set to `uniform`, samples have SNR distributed uniformly within `[snr-min, snr-max]`.
 
-- **`generate_dagman_gwtorch --jobs [int] --memory [str] --disk [str] --samples [int] --cpu [int] --snr-dist [str] --snr-min [int] --snr-max [int]`**:  
+- **`generate_data_dagman_gwtorch --jobs [int] --memory [str] --disk [str] --samples [int] --batch-size [int] --cpu [int] --snr-dist [str] --snr-min [float] --snr-max [float]`**:  
   Generates an **HTCondor DAGMan workflow** for parallel dataset generation using `generate_match_dataset_dag_gwtorch`. It automatically creates:
   - Condor submit file for batched data-generation jobs  
   - DAG file with proper job dependencies  

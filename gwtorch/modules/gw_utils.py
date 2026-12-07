@@ -1,4 +1,7 @@
+import ctypes
 import gc
+import random
+from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.colors import Normalize
@@ -27,45 +30,40 @@ cosmic_psd = pycbc.psd.CosmicExplorerP1600143(flen, delta_f, F_START)
 
 # ------------------------------------------------
 
-def generate_prior(num_samples, snr_type = "powerlaw", uniform_snr_tuple=(8, 100)):
+try:
+    _LIBC = ctypes.CDLL("libc.so.6")
+except Exception:
+    _LIBC = None
+
+
+def release_memory():
+    """Run Python GC and return freed glibc heap pages back to the OS."""
+    gc.collect()
+    if _LIBC is not None:
+        try:
+            _LIBC.malloc_trim(0)
+        except Exception:
+            pass
+
+
+def reseed_all_unseeded():
     """
-    Generate a list of sampled prior parameter dictionaries for binary black hole (BBH) gravitational wave signals.
+    Re-initialize Python, NumPy (legacy + Generator), and Bilby RNGs from
+    fresh OS entropy (/dev/urandom) so neither GW parameters nor noise are
+    ever deterministically seeded or repeated across runs or batches.
+    """
+    random.seed(None)
+    np.random.seed(None)
+    fresh_rng = np.random.default_rng()
+    if hasattr(bilby.core.utils, "random") and hasattr(bilby.core.utils.random, "rng"):
+        bilby.core.utils.random.rng = np.random.default_rng()
+    return fresh_rng
 
-    This function defines prior distributions for various BBH parameters including component spins, 
-    masses, eccentricity, lensing parameters, and signal-to-noise ratio (SNR). It samples from 
-    these distributions to generate synthetic population samples, which are useful for simulations, 
-    training machine learning models, or population studies.
 
-    Parameters
-    ----------
-    num_samples : int
-        The number of prior samples to generate.
-    
-    snr_type : str, optional
-        Type of SNR prior to use. Options are:
-        - "PowerLaw" (default): Samples SNR from a power-law distribution with α = -4 in [15, 500].
-        - "Uniform: Samples SNR from a uniform distribution in [10, 100].
-
-    Returns
-    -------
-    list of dict
-        A list containing `num_samples` dictionaries, each representing a sample of GW parameters 
-        drawn from the defined priors. Each dictionary includes:
-            - chirp_mass
-            - mass_ratio
-            - spin1z, spin2z
-            - eccentricity
-            - coa_phase
-            - polarization
-            - Log_Mlz (log lens mass)
-            - yl (scaled impact parameter)
-            - snr
-
-    Notes
-    -----
-    - Some default parameters from `BBHPriorDict` such as spins (a_1, a_2), orientation angles, 
-      distance, and phase are explicitly removed.
-    - The prior on `chirp_mass` and `mass_ratio` uses component-based uniform priors provided by Bilby.
+def create_prior_dict(snr_type="powerlaw", uniform_snr_tuple=(8, 100)):
+    """
+    Construct a Bilby BBHPriorDict configured for eccentric/lensed/unlensed
+    dataset generation without sampling everything upfront in RAM.
     """
     priors = BBHPriorDict()
 
@@ -79,9 +77,9 @@ def generate_prior(num_samples, snr_type = "powerlaw", uniform_snr_tuple=(8, 100
     priors['spin1z'] = bilby.core.prior.Uniform(name='spin1z', minimum=-0.9, maximum=0.9)
     priors['spin2z'] = bilby.core.prior.Uniform(name='spin2z', minimum=-0.9, maximum=0.9)
     priors['eccentricity'] = bilby.core.prior.Uniform(name='eccentricity', minimum=0.01, maximum=0.6)
-    priors['anomaly'] = bilby.core.prior.Uniform(name='anomaly', minimum=0.0, maximum=2*np.pi, boundary="periodic")
+    priors['anomaly'] = bilby.core.prior.Uniform(name='anomaly', minimum=0.0, maximum=2 * np.pi, boundary="periodic")
     priors['coa_phase'] = bilby.core.prior.Uniform(name='coa_phase', minimum=0.0, maximum=2 * np.pi)
-    priors['polarization'] = bilby.core.prior.Uniform(minimum=0., maximum=np.pi, boundary="periodic")
+    priors['polarization'] = bilby.core.prior.Uniform(minimum=0.0, maximum=np.pi, boundary="periodic")
     priors['Log_Mlz'] = bilby.core.prior.Uniform(minimum=1, maximum=5)
     priors['yl'] = bilby.core.prior.PowerLaw(alpha=1, minimum=0.01, maximum=1.0)
     if snr_type == "powerlaw":
@@ -89,9 +87,26 @@ def generate_prior(num_samples, snr_type = "powerlaw", uniform_snr_tuple=(8, 100
     else:
         priors['snr'] = bilby.core.prior.Uniform(minimum=uniform_snr_tuple[0], maximum=uniform_snr_tuple[1])
 
+    return priors
+
+
+def sample_single_prior(priors):
+    """Draw a single fresh parameter dictionary from `priors`."""
+    sampled = priors.sample(1)
+    return {key: float(sampled[key][0]) for key in sampled}
+
+
+def generate_prior(num_samples, snr_type = "powerlaw", uniform_snr_tuple=(8, 100)):
+    """
+    Generate a list of sampled prior parameter dictionaries for binary black hole (BBH) gravitational wave signals.
+
+    Uses fresh OS entropy so parameter draws are never seeded or repeated.
+    """
+    reseed_all_unseeded()
+    priors = create_prior_dict(snr_type=snr_type, uniform_snr_tuple=uniform_snr_tuple)
     parameters = priors.sample(num_samples)
     return [
-        {key: parameters[key][i] for key in parameters}
+        {key: float(parameters[key][i]) for key in parameters}
         for i in range(num_samples)
     ]
 
@@ -327,9 +342,9 @@ def generate_waveform(num, params, peak_window=(2.0, 2.2), detector=default_dete
 
         target_snr = params['snr']
 
-        ECC_SEED = SEED['ecc_seed']
-        LENS_SEED = SEED['lens_seed']
-        UNLENS_SEED = SEED['unlens_seed']
+        ECC_SEED = SEED.get('ecc_seed') if isinstance(SEED, dict) else None
+        LENS_SEED = SEED.get('lens_seed') if isinstance(SEED, dict) else None
+        UNLENS_SEED = SEED.get('unlens_seed') if isinstance(SEED, dict) else None
 
         ecc_noisy, snr_e, distance_e, ecc_padded = inject_noise_with_target_SNR(ecc, params, mass1, mass2, m_lens, y_lens, target_snr, num, gw_signal_type='eccentric', peak_window=peak_window, detector=detector, SEED=ECC_SEED)
         lens_noisy, snr_l, distance_l, lens_padded = inject_noise_with_target_SNR(lensed, params, mass1, mass2, m_lens, y_lens, target_snr, num, gw_signal_type='lensed', peak_window=peak_window, detector=detector, SEED=LENS_SEED)
@@ -533,16 +548,23 @@ def compute_lensed_waveform(sp, sc, m_lens, y_lens):
 
     sp_freq = sp.to_frequencyseries(delta_f=sp.delta_f)
     sc_freq = sc.to_frequencyseries(delta_f=sc.delta_f)
-    freqs = sp_freq.sample_frequencies
+    freqs_arr = np.asarray(sp_freq.sample_frequencies)
 
-    # Ffs = np.vectorize(lambda f: gwmat.cythonized_point_lens.Ff_effective(f, ml=m_lens, y=y_lens))(freqs)
-    Ffs = [gwmat.cythonized_point_lens.Ff_effective(f, ml=m_lens, y=y_lens) for f in freqs]
+    ffs = np.empty(len(freqs_arr), dtype=np.complex128)
+    ff_func = gwmat.cythonized_point_lens.Ff_effective
+    for idx, f in enumerate(freqs_arr):
+        ffs[idx] = ff_func(float(f), ml=m_lens, y=y_lens)
+    np.conj(ffs, out=ffs)
     t_delay = point_lens.time_delay(ml=m_lens, y=y_lens)
 
-    sp_lens = FrequencySeries(np.conj(Ffs) * sp_freq.numpy(), delta_f=sp_freq.delta_f).cyclic_time_shift(-(t_delay - 0.1))
-    sc_lens = FrequencySeries(np.conj(Ffs) * sc_freq.numpy(), delta_f=sc_freq.delta_f).cyclic_time_shift(-(t_delay - 0.1))
+    sp_lens = FrequencySeries(ffs * sp_freq.numpy(), delta_f=sp_freq.delta_f).cyclic_time_shift(-(t_delay - 0.1))
+    sc_lens = FrequencySeries(ffs * sc_freq.numpy(), delta_f=sc_freq.delta_f).cyclic_time_shift(-(t_delay - 0.1))
+    del ffs, freqs_arr, sp_freq, sc_freq
 
-    return sp_lens.to_timeseries(delta_t=sp_lens.delta_t), sc_lens.to_timeseries(delta_t=sc_lens.delta_t), t_delay
+    sp_lensed_td = sp_lens.to_timeseries(delta_t=sp_lens.delta_t)
+    sc_lensed_td = sc_lens.to_timeseries(delta_t=sc_lens.delta_t)
+    del sp_lens, sc_lens
+    return sp_lensed_td, sc_lensed_td, t_delay
 
 def get_psd_type(detector=default_detector):
     """
@@ -584,7 +606,7 @@ def get_psd_type(detector=default_detector):
 
 def inject_noise_with_target_SNR(gw_signal, params, mass1, mass2, m_lens, y_lens, snr_desired, num,
                                  gw_signal_type='eccentric', peak_window=(2.0, 2.2), 
-                                 detector=default_detector, SEED=None):
+                                 detector=default_detector, SEED=None, rng=None, return_template=True):
     """
     Inject a gravitational wave signal into Gaussian noise and scale it to a target SNR.
 
@@ -677,29 +699,35 @@ def inject_noise_with_target_SNR(gw_signal, params, mass1, mass2, m_lens, y_lens
     """
     PSD_TYPE, psd = get_psd_type(detector)
 
-    noise = generate_noise(PSD_TYPE=PSD_TYPE, seed = int(SEED)) if SEED is not None else generate_noise(PSD_TYPE=PSD_TYPE)
+    noise = generate_noise(PSD_TYPE=PSD_TYPE, seed=int(SEED)) if SEED is not None else generate_noise(PSD_TYPE=PSD_TYPE, seed=None)
 
-    template, delta_t, start_time = inject_signal_with_peak_in_window(
+    template_arr, delta_t, start_time = inject_signal_with_peak_in_window(
                                             signal_ts=gw_signal,
                                             noise_ts=noise,
-                                            peak_window=peak_window)
-    
-    data = pycbc.types.TimeSeries(np.asarray(template) + np.asarray(noise), delta_t=delta_t, epoch=start_time)
-    
-    template = pycbc.types.TimeSeries(template, delta_t=delta_t, epoch=start_time)
-    
-    snr = pycbc.filter.matched_filter(template = template,  data = data, psd = psd, low_frequency_cutoff=F_LOWER)
+                                            peak_window=peak_window,
+                                            rng=rng)
 
-    peak_snr_0 = abs(snr).numpy().max()
+    noise_arr = np.asarray(noise)
+    data = pycbc.types.TimeSeries(template_arr + noise_arr, delta_t=delta_t, epoch=start_time)
+    template = pycbc.types.TimeSeries(template_arr, delta_t=delta_t, epoch=start_time)
 
-    distance = REFERENCE_DISTANCE * (peak_snr_0 / snr_desired) ###### New change made from here
+    snr = pycbc.filter.matched_filter(template=template, data=data, psd=psd, low_frequency_cutoff=F_LOWER)
+    peak_snr_0 = float(abs(snr).numpy().max())
+    del snr, data
 
-    template *= (snr_desired / peak_snr_0)
+    distance = float(REFERENCE_DISTANCE * (peak_snr_0 / snr_desired))
 
-    data = pycbc.types.TimeSeries(np.asarray(template) + np.asarray(noise), delta_t=delta_t, epoch=start_time)
+    template_arr *= (snr_desired / peak_snr_0)
+    template = pycbc.types.TimeSeries(template_arr, delta_t=delta_t, epoch=start_time)
+    data = pycbc.types.TimeSeries(template_arr + noise_arr, delta_t=delta_t, epoch=start_time)
 
-    snr = pycbc.filter.matched_filter(template = template,  data = data, psd = psd, low_frequency_cutoff=F_LOWER)
-    peak_snr = abs(snr).numpy().max() ####### To here
+    snr = pycbc.filter.matched_filter(template=template, data=data, psd=psd, low_frequency_cutoff=F_LOWER)
+    peak_snr = float(abs(snr).numpy().max())
+    del snr, noise, noise_arr, template_arr
+
+    if not return_template:
+        del template
+        template = None
 
     # if gw_signal_type == 'eccentric':
     #     hp, hc = get_td_waveform(approximant='teobresums', mass1=mass1, mass2=mass2,
@@ -767,7 +795,7 @@ def add_noise(signal_ts, detector=default_detector, SEED = None):
 
     return data, peak_snr
 
-def inject_signal_with_peak_in_window(signal_ts, noise_ts, peak_window=(2.0, 2.2)):
+def inject_signal_with_peak_in_window(signal_ts, noise_ts, peak_window=(2.0, 2.2), rng=None):
     """
     Align a gravitational wave signal within a noise timeseries by placing its peak
     randomly inside a specified time window near the end of the noise.
@@ -816,7 +844,10 @@ def inject_signal_with_peak_in_window(signal_ts, noise_ts, peak_window=(2.0, 2.2
     peak_index = np.argmax(np.abs(signal))
 
     min_offset, max_offset = peak_window
-    t_peak = np.random.uniform(duration - max_offset, duration - min_offset)
+    if rng is not None:
+        t_peak = float(rng.uniform(duration - max_offset, duration - min_offset))
+    else:
+        t_peak = float(np.random.default_rng().uniform(duration - max_offset, duration - min_offset))
     target_index = int(t_peak / delta_t)
 
     start_index = target_index - peak_index
@@ -984,25 +1015,349 @@ def save_qtransform_with_checks(waveform_dict, path):
         q  = ts.q_transform(logf=True, norm='mean',
                             frange=(F_LOWER, 512),
                             whiten=True, qrange=(4, 64))
-        stacked_q.append(np.array(q.data).T)
+        stacked_q.append(np.asarray(q.data, dtype=np.float32).T.copy())
+        del q, ts
 
-    max_shape = (
-        max(q.shape[0] for q in stacked_q),
-        max(q.shape[1] for q in stacked_q)
-    )
-    
-    padded_q = [pad_to_shape(q, max_shape) for q in stacked_q]
-    # normed = [Normalize()(q) for q in padded_q]
+    max_h = max(q.shape[0] for q in stacked_q)
+    max_w = max(q.shape[1] for q in stacked_q)
 
-    # stacked = np.stack(normed, axis=0)              # (C, H, W)
-    stacked = np.stack(padded_q, axis=0)              # (C, H, W)
+    stacked = np.zeros((len(stacked_q), max_h, max_w), dtype=np.float32)
+    for idx, q in enumerate(stacked_q):
+        pad_y = max_h - q.shape[0]
+        pad_x = max_w - q.shape[1]
+        y1 = pad_y // 2
+        x1 = pad_x // 2
+        stacked[idx, y1:y1 + q.shape[0], x1:x1 + q.shape[1]] = q
+        stacked_q[idx] = None
+    del stacked_q
 
     out_path = str(path)
     if out_path.endswith('.png'):
         out_path = out_path.replace('.png', '.npy')
-    np.save(out_path, np.asarray(stacked))
-    
+    np.save(out_path, stacked)
+    del stacked
+
     return True
+
+
+def _build_analytic_psd(psd_type, flen, delta_f_val):
+    if psd_type == 'ET':
+        return pycbc.psd.EinsteinTelescopeP1600143(flen, delta_f_val, F_START)
+    if psd_type == 'CE':
+        return pycbc.psd.CosmicExplorerP1600143(flen, delta_f_val, F_START)
+    return pycbc.psd.aLIGOZeroDetHighPower(flen, delta_f_val, F_START)
+
+
+def _detector_representative_name(psd_type):
+    if psd_type == 'ET':
+        return 'E1'
+    if psd_type == 'CE':
+        return 'C1'
+    return 'L1'
+
+
+def _project_inject_and_save_qtransform(
+    pol_plus,
+    pol_cross,
+    params,
+    mass1,
+    mass2,
+    m_lens,
+    y_lens,
+    target_snr,
+    num,
+    gw_signal_type,
+    save_path,
+    detectors,
+    peak_window,
+    rng,
+):
+    """
+    Project (pol_plus, pol_cross) onto one detector at a time, inject fresh
+    unseeded Gaussian noise to `target_snr`, compute its float32 Q-transform
+    channel immediately, discard time-series buffers, and save (C, H, W) float32 .npy.
+    """
+    sky_kwargs = {k: params[k] for k in ('ra', 'dec', 'polarization')}
+    channels = []
+    snrs = []
+
+    for det in detectors:
+        hp_copy = pol_plus.copy()
+        hc_copy = pol_cross.copy()
+        projected = detector_project_and_taper(det, hp_copy, hc_copy, sky_kwargs)
+        del hp_copy, hc_copy
+
+        noisy, peak_snr, _, _ = inject_noise_with_target_SNR(
+            projected,
+            params,
+            mass1,
+            mass2,
+            m_lens,
+            y_lens,
+            target_snr,
+            num,
+            gw_signal_type=gw_signal_type,
+            peak_window=peak_window,
+            detector=det,
+            SEED=None,
+            rng=rng,
+            return_template=False,
+        )
+        del projected
+
+        cropped = noisy.crop(left=24, right=0)
+        del noisy
+
+        ts = TimeSeries.from_pycbc(cropped)
+        del cropped
+        q = ts.q_transform(
+            logf=True,
+            norm='mean',
+            frange=(F_LOWER, 512),
+            whiten=True,
+            qrange=(4, 64),
+        )
+        ch = np.asarray(q.data, dtype=np.float32).T.copy()
+        del q, ts
+
+        channels.append(ch)
+        snrs.append(float(peak_snr))
+
+    max_h = max(ch.shape[0] for ch in channels)
+    max_w = max(ch.shape[1] for ch in channels)
+    stacked = np.zeros((len(channels), max_h, max_w), dtype=np.float32)
+    for idx, ch in enumerate(channels):
+        pad_y = max_h - ch.shape[0]
+        pad_x = max_w - ch.shape[1]
+        y1 = pad_y // 2
+        x1 = pad_x // 2
+        stacked[idx, y1:y1 + ch.shape[0], x1:x1 + ch.shape[1]] = ch
+        channels[idx] = None
+    del channels
+
+    np.save(str(save_path), stacked)
+    del stacked
+    return snrs
+
+
+def detector_project_and_taper(detector, pol_plus, pol_cross, sky_kwargs):
+    projected = detector.project_wave(pol_plus, pol_cross, **sky_kwargs)
+    tapered = taper_timeseries(projected, tapermethod="TAPER_STARTEND", return_lal=False)
+    del projected
+    return tapered
+
+
+def generate_and_save_sample_triplet(
+    num,
+    params,
+    output_path,
+    detectors=detector_list,
+    peak_window=(2.0, 2.2),
+    lnB_mode="match",
+    rng=None,
+):
+    """
+    Memory-bounded, unseeded generator for one paired sample triplet
+    (unlensed/{num}.npy, lensed/{num}.npy, eccentric/{num}.npy).
+
+    - Generates each intrinsic polarization pair ONCE (instead of 4x across detectors).
+    - Processes one class and one detector Q-transform channel (float32) at a time.
+    - Computes match or fitting-factor once per unique detector PSD type.
+    - Cleans up any partially written .npy files if an error occurs mid-sample.
+    """
+    output_path = Path(output_path)
+    ecc_path = output_path / "eccentric" / f"{num}.npy"
+    lens_path = output_path / "lensed" / f"{num}.npy"
+    unlens_path = output_path / "unlensed" / f"{num}.npy"
+    written_paths = []
+
+    if rng is None:
+        rng = np.random.default_rng()
+
+    try:
+        mass1, mass2 = bilby.gw.conversion.chirp_mass_and_mass_ratio_to_component_masses(
+            params['chirp_mass'], params['mass_ratio']
+        )
+        mass1 = float(mass1)
+        mass2 = float(mass2)
+        m_lens = float(10 ** params["Log_Mlz"])
+        y_lens = float(params["yl"])
+        target_snr = float(params["snr"])
+
+        # 1. Quasi-circular base polarizations -> save unlensed Q-transform immediately
+        sp, sc = get_td_waveform(
+            approximant='teobresums',
+            mass1=mass1,
+            mass2=mass2,
+            lambda1=0,
+            lambda2=0,
+            spin1z=params['spin1z'],
+            spin2z=params['spin2z'],
+            distance=REFERENCE_DISTANCE,
+            delta_t=DELTA_T,
+            eccentricity=0.0,
+            coa_phase=params['coa_phase'],
+            f_lower=F_START,
+        )
+
+        snrs_u = _project_inject_and_save_qtransform(
+            sp, sc, params, mass1, mass2, m_lens, y_lens,
+            target_snr, num, 'quasi_circular', unlens_path,
+            detectors, peak_window, rng,
+        )
+        written_paths.append(unlens_path)
+
+        # 2. Lensed polarizations -> free sc immediately -> save lensed Q-transform -> free sc_lensed
+        sp_lensed, sc_lensed, _ = compute_lensed_waveform(sp, sc, m_lens, y_lens)
+        del sc
+
+        snrs_l = _project_inject_and_save_qtransform(
+            sp_lensed, sc_lensed, params, mass1, mass2, m_lens, y_lens,
+            target_snr, num, 'lensed', lens_path,
+            detectors, peak_window, rng,
+        )
+        written_paths.append(lens_path)
+        del sc_lensed
+
+        # 3. Eccentric polarizations -> save eccentric Q-transform -> free hc
+        hp, hc = get_td_waveform(
+            approximant='teobresums',
+            mass1=mass1,
+            mass2=mass2,
+            lambda1=0,
+            lambda2=0,
+            spin1z=params['spin1z'],
+            spin2z=params['spin2z'],
+            distance=REFERENCE_DISTANCE,
+            delta_t=DELTA_T,
+            eccentricity=params['eccentricity'],
+            mean_per_ano=params['anomaly'],
+            coa_phase=params['coa_phase'],
+            f_lower=F_START,
+        )
+
+        snrs_e = _project_inject_and_save_qtransform(
+            hp, hc, params, mass1, mass2, m_lens, y_lens,
+            target_snr, num, 'eccentric', ecc_path,
+            detectors, peak_window, rng,
+        )
+        written_paths.append(ecc_path)
+        del hc
+
+        # 4. Compute network SNR and lnB once per unique PSD type
+        det_psd_types = [get_psd_type(det)[0] for det in detectors]
+        unique_psd_types = list(dict.fromkeys(det_psd_types))
+
+        ecc_factor_by_psd = {}
+        lens_factor_by_psd = {}
+
+        if lnB_mode == "match":
+            tlen = max(len(hp), len(sp), len(sp_lensed))
+            hp.resize(tlen)
+            sp.resize(tlen)
+            sp_lensed.resize(tlen)
+            sp_lensed = pycbc.types.TimeSeries(
+                sp_lensed.data,
+                delta_t=hp.delta_t,
+                epoch=hp.start_time,
+            )
+            duration = hp.duration
+            flen_match = tlen // 2 + 1
+
+            for psd_type in unique_psd_types:
+                psd = _build_analytic_psd(psd_type, flen_match, 1.0 / duration)
+                ecc_factor_by_psd[psd_type] = float(
+                    pycbc.filter.match(hp, sp, psd=psd, low_frequency_cutoff=F_LOWER)[0]
+                )
+                lens_factor_by_psd[psd_type] = float(
+                    pycbc.filter.match(sp_lensed, sp, psd=psd, low_frequency_cutoff=F_LOWER)[0]
+                )
+                del psd
+
+        elif lnB_mode == "ff":
+            for psd_type in unique_psd_types:
+                rep_det_name = _detector_representative_name(psd_type)
+                ecc_res = differential_evolution(
+                    func=objective_function,
+                    bounds=bounds,
+                    args=((hp, REFERENCE_DISTANCE, rep_det_name),),
+                    strategy='best1bin',
+                    maxiter=30,
+                    popsize=15,
+                    disp=False,
+                    workers=1,
+                    updating="deferred",
+                )
+                ecc_factor_by_psd[psd_type] = float(1.0 - ecc_res.fun)
+
+                lens_res = differential_evolution(
+                    func=objective_function,
+                    bounds=bounds,
+                    args=((sp_lensed, REFERENCE_DISTANCE, rep_det_name),),
+                    strategy='best1bin',
+                    maxiter=30,
+                    popsize=15,
+                    disp=False,
+                    workers=1,
+                    updating="deferred",
+                )
+                lens_factor_by_psd[psd_type] = float(1.0 - lens_res.fun)
+
+        del hp, sp, sp_lensed
+
+        snr_u_network = float(np.sqrt(sum(s ** 2 for s in snrs_u)))
+
+        rhosq_e = np.array([s ** 2 for s in snrs_e], dtype=np.float64)
+        factors_e = np.array([ecc_factor_by_psd[pt] for pt in det_psd_types], dtype=np.float64)
+        rho_e_net_sq = float(np.sum(rhosq_e))
+        ff_e_net = float(np.dot(rhosq_e, factors_e) / rho_e_net_sq)
+        ecc_lnB = float(0.5 * rho_e_net_sq * (1.0 - ff_e_net ** 2))
+
+        rhosq_l = np.array([s ** 2 for s in snrs_l], dtype=np.float64)
+        factors_l = np.array([lens_factor_by_psd[pt] for pt in det_psd_types], dtype=np.float64)
+        rho_l_net_sq = float(np.sum(rhosq_l))
+        ff_l_net = float(np.dot(rhosq_l, factors_l) / rho_l_net_sq)
+        lens_lnB = float(0.5 * rho_l_net_sq * (1.0 - ff_l_net ** 2))
+
+        result = {
+            'sample': int(num),
+            'mass1': mass1,
+            'mass2': mass2,
+            'spin1z': float(params['spin1z']),
+            'spin2z': float(params['spin2z']),
+            'eccentricity': float(params['eccentricity']),
+            'anomaly': float(params['anomaly']),
+            'coa_phase': float(params['coa_phase']),
+            'ra': float(params['ra']),
+            'dec': float(params['dec']),
+            'polarization': float(params['polarization']),
+            'm_lens': m_lens,
+            'y_lens': y_lens,
+            'eccentric_snr': float(np.sqrt(rho_e_net_sq)),
+            'lensed_snr': float(np.sqrt(rho_l_net_sq)),
+            'unlensed_snr': snr_u_network,
+            'ecc_lnB': ecc_lnB,
+            'lens_lnB': lens_lnB,
+            'eccentric_saved': True,
+            'lensed_saved': True,
+            'unlensed_saved': True,
+        }
+
+        release_memory()
+        return result
+
+    except Exception as e:
+        print(f"[Sample {num}] Error: {e}")
+        import traceback
+        traceback.print_exc()
+        for p in written_paths:
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+        release_memory()
+        return None
 
 def pad_to_shape(arr, target_shape):
     """
