@@ -577,8 +577,8 @@ def evaluate_and_plot(model, valid_loader, test_loader, device, fold=None, model
     if fold is not None:
         print(f"\n=== FOLD {fold} RESULTS ===")
 
-    print_misclassified_files(val_misclassified, "Validation Set")
-    print_misclassified_files(test_misclassified, "Test Set")
+    # print_misclassified_files(val_misclassified, "Validation Set")
+    # print_misclassified_files(test_misclassified, "Test Set")
     save_misclassified_files_to_txt(val_misclassified, "Validation", results_dir / "misclassified_validation.txt")
     save_misclassified_files_to_txt(test_misclassified, "Test", results_dir / "misclassified_test.txt")
 

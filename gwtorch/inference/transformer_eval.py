@@ -16,7 +16,7 @@ from torch.utils.data import DataLoader, Dataset
 from gwtorch.modules.general_utils import (
     get_file_prefix,
     plot_roc_curves,
-    print_misclassified_files,
+    # print_misclassified_files,
     save_misclassified_files_to_txt,
 )
 from gwtorch.modules.ml_utils import (
@@ -260,7 +260,7 @@ def evaluate_and_plot(model, test_loader, device, results_dir, result_model_name
         compute_roc_auc_with_misclassifications(model, test_loader, device, class_names)
     )
 
-    print_misclassified_files(test_misclassified, "Test Set")
+    # print_misclassified_files(test_misclassified, "Test Set")
     save_misclassified_files_to_txt(test_misclassified, "Test", out_dir / "misclassified_test.txt")
 
     plot_roc_curves(test_fpr, test_tpr, test_roc_auc, class_names, " (Test Set)", out_dir)
