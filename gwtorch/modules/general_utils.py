@@ -4,6 +4,7 @@
 
 import os
 import csv
+import shutil
 import pickle
 import numpy as np
 import pandas as pd
@@ -20,7 +21,7 @@ import matplotlib as mpl
 
 STYLE = {
     # --- Text & fonts ---
-    'text.usetex': True,
+    'text.usetex': shutil.which('latex') is not None,
     'font.family': 'serif',
     'font.serif': ['Computer Modern'],
     'mathtext.default': 'sf',
@@ -238,9 +239,9 @@ def compute_roc_auc_with_misclassifications(model, data_loader, device, class_na
         }
         misclassified_info.append(info)
     
-    # Convert labels to binary format for ROC computation
-    label_binarizer = LabelBinarizer()
-    y_true_binary = label_binarizer.fit_transform(all_labels)
+    # Convert labels to binary format for ROC computation across all expected classes
+    label_binarizer = LabelBinarizer().fit(list(range(len(class_names))))
+    y_true_binary = label_binarizer.transform(all_labels)
     
     # Handle case where we have only 2 classes (binary classification)
     if y_true_binary.shape[1] == 1:
@@ -381,57 +382,30 @@ def save_misclassified_files_to_dict(misclassified_info, filename):
 
 def get_file_prefix(results_dir):
     """
-    Get the file prefix for saving results based on the results directory.
+    Derive a clean file prefix (e.g., 'ViTLinear', 'Binary_SimpleCNN',
+    'SimpleCNN_Fold_2') from `results_dir` regardless of parent path depth.
     """
-    file = str(results_dir)
-    prefix = file.split('/')
-    prefix1 = file.split('/')[1].split('_')
-    prefix2 = None
+    if not results_dir:
+        return "Model"
 
-    if 'fold' in prefix[-1]:
-        prefix2 = file.split('/')[2].split('_')
+    p = Path(results_dir)
+    fold_num = None
+    target_name = p.name
 
-    if len(prefix1) == 2:
-    
-        prefix1 = prefix1[0]
-        if prefix2 is not None:
-            prefix2 = prefix2[1]
+    if target_name.lower().startswith("fold_"):
+        parts = target_name.split("_", 1)
+        if len(parts) == 2 and parts[1]:
+            fold_num = parts[1]
+        target_name = p.parent.name
 
-        if prefix1 == 'ViT' and prefix2 is None:
-            return 'ViT'
-        elif prefix1 == 'CNN' and prefix2 is None:
-            return 'CNN'
-        elif prefix1 == 'SimpleCNN' and prefix2 is None:
-            return 'SimpleCNN'
-        elif prefix1 == 'CvT' and prefix2 is None:
-            return 'CvT'
-        elif prefix1 == 'ViT' and prefix2 is not None:
-            return f'ViT_Fold_{prefix2}'
-        elif prefix1 == 'CNN' and prefix2 is not None:
-            return f'CNN_Fold_{prefix2}'
-        elif prefix1 == 'SimpleCNN' and prefix2 is not None:
-            return f'SimpleCNN_Fold_{prefix2}'
-        elif prefix1 == 'CvT' and prefix2 is not None:
-            return f'CvT_Fold_{prefix2}'
+    if target_name.endswith("_results"):
+        base_prefix = target_name[: -len("_results")]
+    else:
+        base_prefix = target_name or "Model"
 
-    elif len(prefix1) == 3:
-        
-        prefix1 = f"{prefix1[0]}_{prefix1[1]}"
-        if prefix2 is not None:
-            prefix2 = prefix2[1] 
-
-        if prefix1 == 'Binary_ViT' and prefix2 is None:
-            return 'Binary_ViT'
-        elif prefix1 == 'Binary_CNN' and prefix2 is None:
-            return 'Binary_CNN'
-        elif prefix1 == 'Binary_CvT' and prefix2 is None:
-            return 'Binary_CvT'
-        elif prefix1 == 'Binary_ViT' and prefix2 is not None:
-            return f'Binary_ViT_Fold_{prefix2}'
-        elif prefix1 == 'Binary_CNN' and prefix2 is not None:
-            return f'Binary_CNN_Fold_{prefix2}'
-        elif prefix1 == 'Binary_CvT' and prefix2 is not None:
-            return f'Binary_CvT_Fold_{prefix2}'
+    if fold_num is not None:
+        return f"{base_prefix}_Fold_{fold_num}"
+    return base_prefix
 
 def plot_roc_curves(fpr, tpr, roc_auc, class_names, title_suffix="", results_dir=None, scale='linear'):
 
@@ -520,7 +494,7 @@ def plot_confusion_matrix(y_true, y_pred, class_names, title_suffix="", results_
         save_plot_metadata(metadata, results_dir, f'{prefix}_Confusion_Matrix_{title}.pkl')
     # ---------------------
 
-    cm = confusion_matrix(y_true, y_pred)
+    cm = confusion_matrix(y_true, y_pred, labels=list(range(len(class_names))))
     # cm_percentage = cm.astype('float') / cm.sum(axis=1)[:, np.newaxis] * 100
     row_sums = cm.sum(axis=1)[:, np.newaxis]
     cm_percentage = np.divide(
@@ -531,8 +505,8 @@ def plot_confusion_matrix(y_true, y_pred, class_names, title_suffix="", results_
     )
 
 
-    # Only percentages as annotations (escaped % for LaTeX)
-    annotations = [[f"{cm_percentage[i, j]:.1f}\\%" for j in range(cm.shape[1])]
+    pct_sym = "\\%" if mpl.rcParams.get("text.usetex") else "%"
+    annotations = [[f"{cm_percentage[i, j]:.1f}{pct_sym}" for j in range(cm.shape[1])]
                    for i in range(cm.shape[0])]
 
     fig, ax = plt.subplots(figsize=(10, 8))
@@ -545,7 +519,7 @@ def plot_confusion_matrix(y_true, y_pred, class_names, title_suffix="", results_
         yticklabels=class_names,
         ax=ax,
         annot_kws={"fontsize": 16},
-        cbar_kws={"label": "Percentage (\\%)"}
+        cbar_kws={"label": f"Percentage ({pct_sym})"}
     )
 
     ax.set_title(f'Confusion Matrix{title_suffix}')
@@ -739,18 +713,19 @@ def plot_kfold_roc_curves(fold_results, results_dir=None, class_names=None):
         ax.legend(loc="lower right", fontsize=8)
         ax.grid(True, alpha=0.3)
         
-        # Store mean AUC for summary
-        fold_results[f'mean_auc_{class_name.lower().replace(" ", "_")}'] = mean_auc
-        fold_results[f'std_auc_{class_name.lower().replace(" ", "_")}'] = std_auc
+        # Store mean AUC for summary (normalize spaces and hyphens consistently)
+        norm_key = class_name.lower().replace(" ", "_").replace("-", "_")
+        fold_results[f'mean_auc_{norm_key}'] = mean_auc
+        fold_results[f'std_auc_{norm_key}'] = std_auc
     
     # Overall summary plot
-    ax = axes[3]
+    ax = axes[len(class_names)] if len(class_names) < len(axes) else axes[-1]
     ax.axis('off')
     
     # Create summary text
     summary_text = "K-Fold ROC AUC Summary\n" + "="*25 + "\n\n"
     for class_idx, class_name in enumerate(class_names):
-        class_key = class_name.lower().replace(" ", "_")
+        class_key = class_name.lower().replace(" ", "_").replace("-", "_")
         mean_auc = fold_results[f'mean_auc_{class_key}']
         std_auc = fold_results[f'std_auc_{class_key}']
         summary_text += f"{class_name}:\n"
@@ -973,11 +948,14 @@ def plot_misclassification_lnB_histogram(misclassified_files, title_suffix, outp
     eccentric_misclassified_lnB = []
 
     # Iterate through misclassified files and extract their ln(B) values
-    for file_path in misclassified_files:
-        file_path = file_path['file_path'] # Access the path string from the dictionary
-        parts = file_path.split('/')
-        label_str = parts[2].lower()
-        file_number = int(parts[-1].split('.')[0])
+    for item in misclassified_files:
+        file_path = item['file_path']  # Access the path string from the dictionary
+        p = Path(file_path)
+        label_str = p.parent.name.lower()
+        stem = p.stem.split('-')[0]
+        if not stem.isdigit():
+            continue
+        file_number = int(stem)
 
         ln_B = None
         if file_number in df.index:
@@ -1057,9 +1035,12 @@ def plot_misclassification_lnB_broken_axis(misclassified_files, title_suffix, ou
         if not file_path:
             continue
 
-        parts = file_path.split('/')
-        label_str = parts[2].lower()
-        file_number = int(parts[-1].split('.')[0])
+        p = Path(file_path)
+        label_str = p.parent.name.lower()
+        stem = p.stem.split('-')[0]
+        if not stem.isdigit():
+            continue
+        file_number = int(stem)
         ln_B = None
         if file_number in df.index:
             if label_str == 'lensed' and 'lens_lnB' in df.columns:
@@ -1153,7 +1134,7 @@ def plot_misclassification_lnB_broken_axis(misclassified_files, title_suffix, ou
     axes[1, 1].set_title('(Coarse Bins)')
 
     fig.text(0.5, 0.04, 'ln(B) value', ha='center', va='center', fontsize=14)
-    fig.text(0.06, 0.5, 'Percentage of Misclassified Samples (\%)', ha='center', va='center',
+    fig.text(0.06, 0.5, r'Percentage of Misclassified Samples (\%)', ha='center', va='center',
              rotation='vertical', fontsize=14)
 
     plt.tight_layout(rect=[0.07, 0.05, 1, 0.95])

@@ -10,7 +10,13 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 
-from gwtorch.modules.ml_utils import get_model, seed_everything
+from gwtorch.modules.ml_utils import (
+    build_default_transform,
+    get_model,
+    get_safe_dataloader_workers,
+    resolve_eval_files,
+    seed_everything,
+)
 
 
 CLASS_NAMES = ["Lensed", "Eccentric", "Quasi-Circular Unlensed"]
@@ -34,11 +40,10 @@ def discover_npy_files(path_name):
 
 
 def safe_num_workers():
-    cpu_count = os.cpu_count() or 1
-    return max(1, cpu_count - 1)
+    return get_safe_dataloader_workers()
 
 
-def default_transform_224(antialias=False):
+def default_transform_224(antialias=True):
     return transforms.Compose([
         transforms.Resize((224, 224), antialias=antialias),
     ])
@@ -57,6 +62,13 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--alpha", type=float, default=0.45, help="Overlay alpha in [0,1]")
     parser.add_argument("--num-classes", type=int, choices=[2, 3], default=3)
+    parser.add_argument(
+        "--eval-split",
+        type=str,
+        choices=["auto", "test", "val", "all"],
+        default="auto",
+        help="Dataset subset to use ('auto' uses held-out test split when pointed at training directory).",
+    )
     parser.add_argument("--flip-x", dest="flip_x", action="store_true", help="Flip input along x-axis before plotting")
     parser.add_argument("--no-flip-x", dest="flip_x", action="store_false", help="Disable x-axis flip")
     parser.set_defaults(flip_x=False)
@@ -123,6 +135,23 @@ def compute_attention_from_module(module, tokens):
         raise RuntimeError("Selected module does not expose query/key projections.")
 
     bsz, seq_len, _ = q.shape
+
+    # Linformer low-rank projected self-attention (`ViTLinear`):
+    # keys are projected via `proj_k` (N -> k_proj) and values via `proj_v` (N -> k_proj),
+    # so the effective token-to-token mixing matrix is softmax(Q (proj_k^T K)^T / sqrt(d_h)) @ proj_v^T.
+    if hasattr(module, "proj_k"):
+        proj_k = module.proj_k[:seq_len]
+        k_proj = torch.einsum("bnd,nk->bkd", k, proj_k)
+        q_heads = q.view(bsz, seq_len, heads, -1).transpose(1, 2)
+        k_heads = k_proj.view(bsz, k_proj.shape[1], heads, -1).transpose(1, 2)
+        scale = getattr(module, "scale", q_heads.shape[-1] ** -0.5)
+        attn_proj = torch.softmax(torch.matmul(q_heads, k_heads.transpose(-1, -2)) * scale, dim=-1)
+
+        proj_v = getattr(module, "proj_v", proj_k)[:seq_len]
+        effective_attn = torch.matmul(attn_proj, proj_v.transpose(0, 1)).abs()
+        cls_to_patches = effective_attn[:, :, 0, 1:].mean(dim=1)
+        return cls_to_patches
+
     q = q.view(bsz, seq_len, heads, -1).transpose(1, 2)
     k = k.view(bsz, seq_len, heads, -1).transpose(1, 2)
 
@@ -196,13 +225,21 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
 
-    files = discover_npy_files(args.path_name)
-    if args.num_classes == 2:
-        files = [p for p in files if class_from_file_path(p).lower() in {"lensed", "eccentric"}]
-    if not files:
-        raise FileNotFoundError(f"No .npy files found under {args.path_name}/*/*.npy")
+    model_file = Path(args.model_path)
+    if not model_file.exists():
+        model_file = Path("./models") / args.model_path
+    if not model_file.exists():
+        raise FileNotFoundError(f"No pre-trained model found at {args.model_path} or {Path('./models') / args.model_path}.")
 
-    transform = default_transform_224(antialias=False)
+    files = resolve_eval_files(
+        path_name=args.path_name,
+        num_classes=args.num_classes,
+        eval_split=args.eval_split,
+        model_path=model_file,
+        seed=args.seed,
+    )
+
+    transform = build_default_transform()
     class_names = get_class_names(args.num_classes)
     label_map = get_label_map(args.num_classes)
     dataset = GWDataset(files, label_map=label_map, transform=transform, flip_x=args.flip_x)
@@ -216,12 +253,6 @@ def main():
 
     num_channels = dataset[0][0].shape[0]
     model = get_model(name=args.model, num_channels=num_channels, device=device, num_classes=args.num_classes)
-
-    model_file = Path(args.model_path)
-    if not model_file.exists():
-        model_file = Path("./models") / args.model_path
-    if not model_file.exists():
-        raise FileNotFoundError(f"No pre-trained model found at {args.model_path} or {Path('./models') / args.model_path}.")
     model.load_state_dict(torch.load(model_file, map_location=device))
     model.eval()
 
@@ -234,7 +265,8 @@ def main():
     handle = attn_module.register_forward_hook(hook_fn)
 
     alpha = float(np.clip(args.alpha, 0.0, 1.0))
-    output_dir = Path(args.results_dir) / f"{args.model}_results" / "Attention_Maps"
+    result_prefix = f"Binary_{args.model}" if args.num_classes == 2 else args.model
+    output_dir = Path(args.results_dir) / f"{result_prefix}_results" / "Attention_Maps"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     collected = {i: 0 for i in range(len(class_names))}

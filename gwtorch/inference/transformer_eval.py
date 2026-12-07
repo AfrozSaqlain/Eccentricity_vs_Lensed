@@ -1,58 +1,77 @@
-import os
-import glob
 import argparse
-import numpy as np
-import pandas as pd # <-- NEW: Added pandas dependency
+import os
 from pathlib import Path
 
-import torch
-from torch.utils.data import DataLoader, Dataset
-from torchvision import transforms
-import torch.nn.functional as F
-
-from sklearn.metrics import classification_report, confusion_matrix, roc_curve, auc
-from sklearn.preprocessing import LabelBinarizer
+import matplotlib as mpl
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 import seaborn as sns
+import torch
+import torch.nn.functional as F
+from sklearn.metrics import auc, classification_report, confusion_matrix, roc_curve
+from sklearn.preprocessing import LabelBinarizer
+from torch.utils.data import DataLoader, Dataset
 
 from gwtorch.modules.general_utils import (
+    get_file_prefix,
+    plot_roc_curves,
     print_misclassified_files,
     save_misclassified_files_to_txt,
-    get_file_prefix,
-    plot_roc_curves
 )
-
 from gwtorch.modules.ml_utils import (
+    build_default_transform,
     get_model,
+    get_safe_dataloader_workers,
+    resolve_eval_files,
+    resolve_meta_csv_path,
     seed_everything,
 )
 
+
 def parse_args():
-    parser = argparse.ArgumentParser(description="Test Transformer for GW classification")
-    parser.add_argument('--model', type=str, default='ViT', choices=['CvT', 'ViT', 'ViTLinear'], help='Model to evaluate')
-    parser.add_argument('--batch-size', type=int, default=512)
-    parser.add_argument('--model-path', type=str, default='vit_model.pth', help="Path to the trained model (.pth file)")
-    parser.add_argument('--path-name', type=str, default='data', help='Path to the dataset directory.')
-    parser.add_argument('--results-dir', type=str, default='inference_results', help='Path to save inference results.')
-    parser.add_argument('--meta-csv', type=str, default='./results/data_parameters.csv', help='Path to the metadata CSV file.')
-    parser.add_argument('--lnB-min', type=float, default=None, help='Minimum lnB value for confusion matrix filtering.')
-    parser.add_argument('--lnB-max', type=float, default=None, help='Maximum lnB value for confusion matrix filtering.')
-    parser.add_argument('--num-classes', type=int, choices=[2, 3], default=3, help='Number of output classes in the checkpoint.')
+    parser = argparse.ArgumentParser(description="Evaluate Transformer for GW classification")
+    parser.add_argument("--model", type=str, default="ViT", choices=["CvT", "ViT", "ViTLinear"], help="Model to evaluate")
+    parser.add_argument("--batch-size", type=int, default=512)
+    parser.add_argument("--model-path", type=str, default="vit_model.pth", help="Path to the trained model (.pth file)")
+    parser.add_argument("--path-name", type=str, default="data", help="Path to the dataset directory.")
+    parser.add_argument("--results-dir", type=str, default="inference_results", help="Path to save inference results.")
+    parser.add_argument("--meta-csv", type=str, default=None, help="Optional path to the metadata CSV file.")
+    parser.add_argument("--lnB-min", type=float, default=None, help="Minimum lnB value for confusion matrix filtering.")
+    parser.add_argument("--lnB-max", type=float, default=None, help="Maximum lnB value for confusion matrix filtering.")
+    parser.add_argument("--num-classes", type=int, choices=[2, 3], default=3, help="Number of output classes in the checkpoint.")
+    parser.add_argument(
+        "--eval-split",
+        type=str,
+        choices=["auto", "test", "val", "all"],
+        default="auto",
+        help=(
+            "Which subset of --path-name to evaluate: 'auto' (default) uses the held-out "
+            "test split when --path-name is the training dataset and all files when --path-name "
+            "is a standalone test directory."
+        ),
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Seed for deterministic split reproduction.")
     return parser.parse_args()
 
 
-# <-- MODIFIED: Using your provided GWDataset class -->
 class GWDataset(Dataset):
-    def __init__(self, file_list, transform=None, meta_csv='./results/data_parameters.csv'):
+    def __init__(self, file_list, transform=None, path_name="data", meta_csv=None, num_classes=3):
         self.file_list = file_list
         self.transform = transform
-        try:
-            self.df = pd.read_csv(meta_csv)
-            # set index if sample column exists
-            if 'sample' in self.df.columns:
-                self.df = self.df.set_index('sample')
-        except FileNotFoundError:
-            print(f"Warning: Metadata file not found at {meta_csv}. lnB values will be 0.")
+        self.label_map = (
+            {"lensed": 0, "eccentric": 1}
+            if num_classes == 2
+            else {"lensed": 0, "eccentric": 1, "unlensed": 2}
+        )
+
+        csv_path = resolve_meta_csv_path(path_name=path_name, meta_csv=meta_csv)
+        if csv_path.exists():
+            self.df = pd.read_csv(csv_path)
+            if "sample" in self.df.columns:
+                self.df = self.df.set_index("sample")
+        else:
+            print(f"Warning: Metadata file not found at {csv_path}. lnB values will default to 0.")
             self.df = None
 
     def __len__(self):
@@ -61,69 +80,83 @@ class GWDataset(Dataset):
     def __getitem__(self, idx):
         file_path = self.file_list[idx]
 
-        # Assumes loaded array is [C, H, W]
         arr = np.load(file_path).astype(np.float32)
+        if arr.ndim == 2:
+            arr = arr[np.newaxis, :, :]
         arr = torch.from_numpy(arr)
 
         if self.transform:
             arr = self.transform(arr)
 
-        label_str = file_path.split("/")[-2].lower() # Safer way to get class folder
-        label = {'lensed': 0, 'eccentric': 1, 'unlensed': 2}[label_str]
+        label_str = Path(file_path).parent.name.lower()
+        label = self.label_map[label_str]
 
         ln_B = 0.0
         if self.df is not None:
-            try:
-                # Assumes filename is like '.../123.npy'
-                file_number = int(os.path.basename(file_path).split('.')[0])
-
+            stem = Path(file_path).stem.split("-")[0]
+            if stem.isdigit():
+                file_number = int(stem)
                 if file_number in self.df.index:
-                    if label_str == 'lensed' and 'lens_lnB' in self.df.columns:
-                        ln_B = self.df.loc[file_number, 'lens_lnB']
-                    elif label_str == 'eccentric' and 'ecc_lnB' in self.df.columns:
-                        ln_B = self.df.loc[file_number, 'ecc_lnB']
-                    elif label_str == 'unlensed':
-                        # Assign a high value for unlensed if needed for filtering
-                        ln_B = 100
-            except (ValueError, KeyError) as e:
-                # Handle cases where filename isn't a number or key is missing
-                pass
+                    if label_str == "lensed" and "lens_lnB" in self.df.columns:
+                        ln_B = float(self.df.loc[file_number, "lens_lnB"])
+                    elif label_str == "eccentric" and "ecc_lnB" in self.df.columns:
+                        ln_B = float(self.df.loc[file_number, "ecc_lnB"])
+                    elif label_str == "unlensed":
+                        ln_B = 100.0
 
         return arr, label, ln_B, file_path
 
 
-# <-- MODIFIED: Updated collate function to handle ln_B -->
 def custom_collate_fn(batch):
     images, labels, lnBs, img_paths = zip(*batch)
     return torch.stack(images), torch.tensor(labels), lnBs, img_paths
 
 
-def load_all_data(path_name='data', batch_size=32, meta_csv='./results/data_parameters.csv', num_classes=3):
-    all_files = glob.glob(f'{path_name}/*/*.npy')
-    if num_classes == 2:
-        all_files = [p for p in all_files if Path(p).parent.name.lower() in {'lensed', 'eccentric'}]
+def resolve_checkpoint_path(model_path_arg):
+    candidate = Path(model_path_arg)
+    if candidate.exists():
+        return candidate
+    in_models = Path("./models") / model_path_arg
+    if in_models.exists():
+        return in_models
+    raise FileNotFoundError(
+        f"No model found at '{model_path_arg}' or '{in_models}'. Please provide a valid model path."
+    )
 
-    transform = transforms.Compose([
-        transforms.Resize((224, 224), antialias=True),
-    ])
 
-    test_data = GWDataset(all_files, transform=transform, meta_csv=meta_csv)
-
+def load_eval_data(path_name, batch_size, meta_csv, num_classes, eval_split, model_path, seed):
+    eval_files = resolve_eval_files(
+        path_name=path_name,
+        num_classes=num_classes,
+        eval_split=eval_split,
+        model_path=model_path,
+        seed=seed,
+    )
+    transform = build_default_transform()
+    test_data = GWDataset(
+        eval_files,
+        transform=transform,
+        path_name=path_name,
+        meta_csv=meta_csv,
+        num_classes=num_classes,
+    )
     num_channels = test_data[0][0].shape[0]
-
-    test_loader = DataLoader(test_data, batch_size=batch_size, shuffle=False,
-                             num_workers=os.cpu_count(), collate_fn=custom_collate_fn)
-
+    test_loader = DataLoader(
+        test_data,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=get_safe_dataloader_workers(),
+        collate_fn=custom_collate_fn,
+    )
     return num_channels, test_loader
 
 
-# <-- MODIFIED: Function now collects and returns lnB values -->
 def compute_roc_auc_with_misclassifications(model, data_loader, device, class_names):
     model.eval()
     all_labels, all_predictions, all_probabilities, all_img_paths, all_lnBs = [], [], [], [], []
 
     with torch.no_grad():
-        for data, labels, lnBs, img_paths in data_loader: # <-- Updated loop unpacking
+        for data, labels, lnBs, img_paths in data_loader:
             data, labels = data.to(device), labels.to(device)
 
             outputs = model(data)
@@ -134,28 +167,34 @@ def compute_roc_auc_with_misclassifications(model, data_loader, device, class_na
             all_predictions.extend(predictions.cpu().numpy())
             all_probabilities.extend(probabilities.cpu().numpy())
             all_img_paths.extend(img_paths)
-            all_lnBs.extend(lnBs) # <-- Collect lnB values
+            all_lnBs.extend(lnBs)
 
-    all_labels, all_predictions = np.array(all_labels), np.array(all_predictions)
-    all_probabilities, all_lnBs = np.array(all_probabilities), np.array(all_lnBs)
+    all_labels = np.array(all_labels)
+    all_predictions = np.array(all_predictions)
+    all_probabilities = np.array(all_probabilities)
+    all_lnBs = np.array(all_lnBs)
 
-    # Find misclassified samples
     misclassified_mask = all_labels != all_predictions
     misclassified_indices = np.where(misclassified_mask)[0]
-    misclassified_info = [{
-        'file_path': all_img_paths[idx],
-        'true_class': class_names[all_labels[idx]],
-        'predicted_class': class_names[all_predictions[idx]],
-    } for idx in misclassified_indices]
+    misclassified_info = [
+        {
+            "file_path": all_img_paths[idx],
+            "true_label": all_labels[idx],
+            "predicted_label": all_predictions[idx],
+            "true_class": class_names[all_labels[idx]],
+            "predicted_class": class_names[all_predictions[idx]],
+            "prediction_probabilities": all_probabilities[idx],
+        }
+        for idx in misclassified_indices
+    ]
 
-    # ROC computation
-    label_binarizer = LabelBinarizer().fit(all_labels)
+    label_binarizer = LabelBinarizer().fit(range(len(class_names)))
     y_true_binary = label_binarizer.transform(all_labels)
     if y_true_binary.shape[1] == 1:
         y_true_binary = np.hstack([1 - y_true_binary, y_true_binary])
     n_classes = y_true_binary.shape[1]
-    
-    fpr, tpr, roc_auc = dict(), dict(), dict()
+
+    fpr, tpr, roc_auc = {}, {}, {}
     for i in range(n_classes):
         fpr[i], tpr[i], _ = roc_curve(y_true_binary[:, i], all_probabilities[:, i])
         roc_auc[i] = auc(fpr[i], tpr[i])
@@ -173,58 +212,76 @@ def plot_confusion_matrix(y_true, y_pred, class_names, title_suffix="", results_
         print(f"Skipping confusion matrix for '{title_suffix}': No data points after filtering.")
         return
 
-    prefix = get_file_prefix(results_dir) if results_dir else ''
-    title = title_suffix.replace(' ', '_').replace('(', '').replace(')', '').replace(',', '')
+    prefix = get_file_prefix(results_dir) if results_dir else ""
+    title = title_suffix.replace(" ", "_").replace("(", "").replace(")", "").replace(",", "")
 
-    cm = confusion_matrix(y_true, y_pred)
+    cm = confusion_matrix(y_true, y_pred, labels=list(range(len(class_names))))
     row_sums = cm.sum(axis=1)[:, np.newaxis]
-    cm_percentage = np.divide(cm.astype('float') * 100, row_sums, out=np.zeros_like(cm, dtype=float), where=row_sums != 0)
+    cm_percentage = np.divide(
+        cm.astype("float") * 100,
+        row_sums,
+        out=np.zeros_like(cm, dtype=float),
+        where=row_sums != 0,
+    )
 
-    annotations = [[f"{cm_percentage[i, j]:.1f}%" for j in range(cm.shape[1])] for i in range(cm.shape[0])]
+    pct_sym = "\\%" if mpl.rcParams.get("text.usetex") else "%"
+    annotations = [
+        [f"{cm_percentage[i, j]:.1f}{pct_sym}" for j in range(cm.shape[1])]
+        for i in range(cm.shape[0])
+    ]
 
     fig, ax = plt.subplots(figsize=(10, 8))
-    sns.heatmap(cm_percentage, annot=annotations, fmt='', cmap='Blues', xticklabels=class_names, yticklabels=class_names, ax=ax)
-    ax.set_title(rf'Confusion Matrix{title_suffix}')
-    ax.set_xlabel('Predicted Label')
-    ax.set_ylabel('True Label')
+    sns.heatmap(
+        cm_percentage,
+        annot=annotations,
+        fmt="",
+        cmap="Blues",
+        xticklabels=class_names,
+        yticklabels=class_names,
+        ax=ax,
+    )
+    ax.set_title(rf"Confusion Matrix{title_suffix}")
+    ax.set_xlabel("Predicted Label")
+    ax.set_ylabel("True Label")
     plt.tight_layout()
 
     if results_dir:
         results_dir = Path(results_dir)
-        os.makedirs(results_dir / 'Plots', exist_ok=True)
-        fig.savefig(results_dir / f'Plots/{prefix}_Confusion_Matrix{title}.pdf', dpi=300, bbox_inches='tight')
-    plt.show()
+        os.makedirs(results_dir / "Plots", exist_ok=True)
+        fig.savefig(results_dir / f"Plots/{prefix}_Confusion_Matrix{title}.pdf", dpi=300, bbox_inches="tight")
+    plt.close(fig)
 
 
-# <-- MODIFIED: Function now accepts args to perform filtering -->
-def evaluate_and_plot(model, test_loader, device, results_dir, model_name, args, class_names):
-    results_dir = Path(f'./{results_dir}/{model_name}_results')
+def evaluate_and_plot(model, test_loader, device, results_dir, result_model_name, args, class_names):
+    out_dir = Path(results_dir) / f"{result_model_name}_results"
+    (out_dir / "Plots").mkdir(parents=True, exist_ok=True)
 
-    test_fpr, test_tpr, test_roc_auc, test_labels, test_preds, test_misclassified, test_lnBs = \
+    test_fpr, test_tpr, test_roc_auc, test_labels, test_preds, test_misclassified, test_lnBs = (
         compute_roc_auc_with_misclassifications(model, test_loader, device, class_names)
+    )
 
-    plot_roc_curves(test_fpr, test_tpr, test_roc_auc, class_names, " (Test Set)", results_dir)
+    print_misclassified_files(test_misclassified, "Test Set")
+    save_misclassified_files_to_txt(test_misclassified, "Test", out_dir / "misclassified_test.txt")
 
-    # Plot unfiltered confusion matrix first
-    plot_confusion_matrix(test_labels, test_preds, class_names, " (Test Set, All Data)", results_dir)
+    plot_roc_curves(test_fpr, test_tpr, test_roc_auc, class_names, " (Test Set)", out_dir)
+    plot_confusion_matrix(test_labels, test_preds, class_names, " (Test Set, All Data)", out_dir)
 
-    # --- NEW: Filtering Logic based on args ---
     if args.lnB_min is not None or args.lnB_max is not None:
         mask = np.ones_like(test_lnBs, dtype=bool)
         filter_parts = []
 
         if args.lnB_min is not None:
-            mask &= (test_lnBs >= args.lnB_min)
-            filter_parts.append(f'lnB >= {args.lnB_min}')
+            mask &= test_lnBs >= args.lnB_min
+            filter_parts.append(f"lnB >= {args.lnB_min}")
 
         if args.lnB_max is not None:
-            mask &= (test_lnBs <= args.lnB_max)
-            filter_parts.append(f'lnB <= {args.lnB_max}')
+            mask &= test_lnBs <= args.lnB_max
+            filter_parts.append(f"lnB <= {args.lnB_max}")
 
         filtered_labels = test_labels[mask]
         filtered_preds = test_preds[mask]
 
-        filter_str = ' and '.join(filter_parts)
+        filter_str = " and ".join(filter_parts)
         title_suffix = f" (Test Set, Filtered by {filter_str})"
 
         print("-" * 50)
@@ -232,42 +289,51 @@ def evaluate_and_plot(model, test_loader, device, results_dir, model_name, args,
         print(f"{len(filtered_labels)} out of {len(test_labels)} samples remaining.")
         print("-" * 50)
 
-        plot_confusion_matrix(filtered_labels, filtered_preds, class_names, title_suffix, results_dir)
-    
-    # Classification report on all data
-    print("\nTest Classification Report (on all test data):")
-    report = classification_report(test_labels, test_preds, target_names=class_names, zero_division=0)
+        plot_confusion_matrix(filtered_labels, filtered_preds, class_names, title_suffix, out_dir)
+
+    print("\nTest Classification Report (on evaluated test data):")
+    report = classification_report(
+        test_labels,
+        test_preds,
+        labels=list(range(len(class_names))),
+        target_names=class_names,
+        zero_division=0,
+    )
     print(report)
-    with open(results_dir / "test_classification_report.txt", "w") as f:
+    with open(out_dir / "test_classification_report.txt", "w") as f:
         f.write("Test Classification Report:\n" + report)
 
 
 def main():
     args = parse_args()
-    os.makedirs(f'./{args.results_dir}/{args.model}_results/Plots', exist_ok=True)
-    seed_everything(42)
+    seed_everything(args.seed)
 
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
 
-    num_channels, test_loader = load_all_data(
+    ckpt_file = resolve_checkpoint_path(args.model_path)
+    state_dict = torch.load(ckpt_file, map_location=device)
+
+    num_channels, test_loader = load_eval_data(
         path_name=args.path_name,
         batch_size=args.batch_size,
-        meta_csv=args.meta_csv, # <-- Pass meta_csv path
+        meta_csv=args.meta_csv,
         num_classes=args.num_classes,
+        eval_split=args.eval_split,
+        model_path=ckpt_file,
+        seed=args.seed,
     )
     model = get_model(args.model, num_channels=num_channels, device=device, num_classes=args.num_classes)
+    model.load_state_dict(state_dict)
+    print(f"Model loaded from {ckpt_file}")
 
-    model_full_path = f'./models/{args.model_path}'
-    if os.path.exists(model_full_path):
-        model.load_state_dict(torch.load(model_full_path, map_location=device))
-        print(f"Model loaded from {model_full_path}")
-    else:
-        print(f"Error: No model found at {model_full_path}. Please provide a valid model path.")
-        return
-
-    class_names = ['Lensed', 'Eccentric'] if args.num_classes == 2 else ['Lensed', 'Eccentric', 'Quasi-Circular Unlensed']
-    evaluate_and_plot(model, test_loader, device, args.results_dir, args.model, args, class_names)
+    class_names = (
+        ["Lensed", "Eccentric"]
+        if args.num_classes == 2
+        else ["Lensed", "Eccentric", "Quasi-Circular Unlensed"]
+    )
+    result_model_name = f"Binary_{args.model}" if args.num_classes == 2 else args.model
+    evaluate_and_plot(model, test_loader, device, args.results_dir, result_model_name, args, class_names)
 
 
 if __name__ == "__main__":

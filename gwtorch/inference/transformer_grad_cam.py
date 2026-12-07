@@ -20,7 +20,13 @@ from pytorch_grad_cam.utils.image import show_cam_on_image
 from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
 
 
-from gwtorch.modules.ml_utils import seed_everything, get_model
+from gwtorch.modules.ml_utils import (
+    build_default_transform,
+    get_model,
+    get_safe_dataloader_workers,
+    resolve_eval_files,
+    seed_everything,
+)
 
 
 # ================= ARGUMENTS =================
@@ -32,6 +38,8 @@ def parse_args():
     parser.add_argument('--path-name', type=str, default='data')
     parser.add_argument('--results-dir', type=str, default='inference_results')
     parser.add_argument('--num-classes', type=int, choices=[2, 3], default=3)
+    parser.add_argument('--eval-split', type=str, choices=['auto', 'test', 'val', 'all'], default='auto')
+    parser.add_argument('--seed', type=int, default=42)
     return parser.parse_args()
 
 
@@ -72,24 +80,28 @@ def custom_collate_fn(batch):
     return torch.stack(images), torch.tensor(labels), paths
 
 
-def load_all_data(path_name='data', batch_size=32, num_classes=3):
-    all_files = glob.glob(f'{path_name}/*/*.npy')
-    if num_classes == 2:
-        all_files = [p for p in all_files if Path(p).parent.name.lower() in {'lensed', 'eccentric'}]
-    if not all_files:
-        print(f"No files found in {path_name}")
-        sys.exit(1)
+def load_all_data(path_name='data', batch_size=32, num_classes=3, eval_split='auto', model_path=None, seed=42):
+    all_files = resolve_eval_files(
+        path_name=path_name,
+        num_classes=num_classes,
+        eval_split=eval_split,
+        model_path=model_path,
+        seed=seed,
+    )
 
-    transform = transforms.Compose([
-        transforms.Resize((224, 224), antialias=True),
-    ])
+    transform = build_default_transform()
 
     dataset = GWDataset(all_files, transform=transform)
     sample_data = dataset[0][0]
     num_channels = sample_data.shape[0]
 
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False,
-                        num_workers=os.cpu_count(), collate_fn=custom_collate_fn)
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=get_safe_dataloader_workers(),
+        collate_fn=custom_collate_fn,
+    )
 
     return num_channels, loader
 
@@ -217,8 +229,9 @@ def visualize_gradcam(model, loader, device, class_names, results_dir, model_nam
 
 
 # ================= EVALUATION =================
-def evaluate(model, loader, device, results_dir, model_name, class_names):
-    results_dir = Path(f'./{results_dir}/{model_name}_results')
+def evaluate(model, loader, device, results_dir, model_name, class_names, num_classes=3):
+    result_prefix = f'Binary_{model_name}' if num_classes == 2 else model_name
+    results_dir = Path(f'./{results_dir}/{result_prefix}_results')
     os.makedirs(results_dir, exist_ok=True)
 
     model.eval()
@@ -237,6 +250,7 @@ def evaluate(model, loader, device, results_dir, model_name, class_names):
 
     print("\nClassification Report:")
     print(classification_report(all_labels, all_preds,
+                                labels=list(range(len(class_names))),
                                 target_names=class_names,
                                 zero_division=0))
 
@@ -253,26 +267,29 @@ def evaluate(model, loader, device, results_dir, model_name, class_names):
 # ================= MAIN =================
 def main():
     args = parse_args()
-    seed_everything(42)
+    seed_everything(args.seed)
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print("Using device:", device)
+
+    model_path = f'./models/{args.model_path}'
+    if not os.path.exists(model_path):
+        model_path = args.model_path
 
     # 1. Load Data
     num_channels, loader = load_all_data(
         path_name=args.path_name,
         batch_size=args.batch_size,
         num_classes=args.num_classes,
+        eval_split=args.eval_split,
+        model_path=model_path,
+        seed=args.seed,
     )
 
     # 2. Initialize Model
     model = get_model(args.model, num_channels, device, num_classes=args.num_classes)
     
     # 3. Load Weights
-    model_path = f'./models/{args.model_path}'
-    if not os.path.exists(model_path):
-        model_path = args.model_path
-    
     if os.path.exists(model_path):
         try:
             state_dict = torch.load(model_path, map_location=device)
@@ -282,11 +299,11 @@ def main():
             print(f"Failed to load weights: {e}")
             return
     else:
-        print(f"Warning: Model path {model_path} not found. Running with random weights.")
+        raise FileNotFoundError(f"Model path '{model_path}' not found.")
 
     # 4. Run
     class_names = ['Lensed', 'Eccentric'] if args.num_classes == 2 else ['Lensed', 'Eccentric', 'Quasi-Circular Unlensed']
-    evaluate(model, loader, device, args.results_dir, args.model, class_names)
+    evaluate(model, loader, device, args.results_dir, args.model, class_names, num_classes=args.num_classes)
 
 
 if __name__ == "__main__":

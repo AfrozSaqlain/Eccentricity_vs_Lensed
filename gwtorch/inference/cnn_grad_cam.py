@@ -11,7 +11,13 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 
-from gwtorch.modules.ml_utils import seed_everything, get_model
+from gwtorch.modules.ml_utils import (
+    build_default_transform,
+    get_model,
+    get_safe_dataloader_workers,
+    resolve_eval_files,
+    seed_everything,
+)
 
 
 CLASS_NAMES = ['Lensed', 'Eccentric', 'Quasi-Circular Unlensed']
@@ -28,8 +34,7 @@ def class_from_file_path(file_path):
 
 
 def safe_num_workers():
-    cpu_count = os.cpu_count() or 1
-    return max(1, cpu_count - 1)
+    return get_safe_dataloader_workers()
 
 
 def parse_args():
@@ -42,6 +47,8 @@ def parse_args():
     parser.add_argument('--results-dir', type=str, default='inference_results', help='Base directory for output artifacts')
     parser.add_argument('--seed', type=int, default=42, help='Random seed for reproducibility')
     parser.add_argument('--num-classes', type=int, choices=[2, 3], default=3, help='Number of output classes in the checkpoint.')
+    parser.add_argument('--eval-split', type=str, choices=['auto', 'test', 'val', 'all'], default='auto',
+                        help="Dataset subset to use ('auto' selects held-out test split when pointed at training folder).")
     parser.add_argument('--flip-x', dest='flip_x', action='store_true', help='Flip images along x-axis before any transforms.')
     parser.add_argument('--no-flip-x', dest='flip_x', action='store_false', help='Disable x-axis flip.')
     parser.set_defaults(flip_x=False)
@@ -81,16 +88,16 @@ def custom_collate_fn(batch):
     return torch.stack(images), torch.tensor(labels), file_paths
 
 
-def load_data(path_name='data', batch_size=128, flip_x=True, num_classes=3):
-    all_files = sorted(glob.glob(f'{path_name}/*/*.npy'))
-    if num_classes == 2:
-        all_files = [p for p in all_files if class_from_file_path(p).lower() in {'lensed', 'eccentric'}]
-    if not all_files:
-        raise FileNotFoundError(f'No .npy files found under {path_name}/*/*.npy')
+def load_data(path_name='data', batch_size=128, flip_x=True, num_classes=3, eval_split='auto', model_path=None, seed=42):
+    all_files = resolve_eval_files(
+        path_name=path_name,
+        num_classes=num_classes,
+        eval_split=eval_split,
+        model_path=model_path,
+        seed=seed,
+    )
 
-    transform = transforms.Compose([
-        transforms.Resize((224, 224), antialias=True),
-    ])
+    transform = build_default_transform()
 
     dataset = GWDataset(all_files, transform=transform, flip_x=flip_x)
     num_channels = dataset[0][0].shape[0]
@@ -232,14 +239,23 @@ def main():
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print(f'Using device: {device}')
 
-    num_channels, loader = load_data(path_name=args.path_name, batch_size=args.batch_size, flip_x=args.flip_x, num_classes=args.num_classes)
-
-    model = get_model(name=args.model, num_channels=num_channels, device=device, num_classes=args.num_classes)
     model_file = Path(args.model_path)
     if not model_file.exists():
         model_file = Path('./models') / args.model_path
     if not model_file.exists():
         raise FileNotFoundError(f"No pre-trained model found at {args.model_path} or {Path('./models') / args.model_path}.")
+
+    num_channels, loader = load_data(
+        path_name=args.path_name,
+        batch_size=args.batch_size,
+        flip_x=args.flip_x,
+        num_classes=args.num_classes,
+        eval_split=args.eval_split,
+        model_path=model_file,
+        seed=args.seed,
+    )
+
+    model = get_model(name=args.model, num_channels=num_channels, device=device, num_classes=args.num_classes)
     model.load_state_dict(torch.load(model_file, map_location=device))
     model.eval()
 
@@ -262,7 +278,8 @@ def main():
     if all(len(v) == 0 for v in selected.values()):
         raise RuntimeError('No correctly classified samples were found in the provided dataset.')
 
-    output_dir = Path(args.results_dir) / f'{args.model}_results' / 'GradCAM_Maps'
+    result_prefix = f'Binary_{args.model}' if args.num_classes == 2 else args.model
+    output_dir = Path(args.results_dir) / f'{result_prefix}_results' / 'GradCAM_Maps'
     output_dir.mkdir(parents=True, exist_ok=True)
 
     cam_generator = GradCAM(model, target_layer)
