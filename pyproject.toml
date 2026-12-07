@@ -32,7 +32,9 @@ ml = [
 gw = [
     "PyCBC==2.9.0",
     "bilby==2.5.1",
-    "gwpy==3.0.12"
+    "gwpy==3.0.12",
+    "astropy<8",
+    "setuptools<81"
 ]
 
 all = [
@@ -45,7 +47,9 @@ all = [
     "grad-cam>=1.5.4",
     "PyCBC==2.9.0",
     "bilby==2.5.1",
-    "gwpy==3.0.12"
+    "gwpy==3.0.12",
+    "astropy<8",
+    "setuptools<81"
 ]
 
 [project.scripts]

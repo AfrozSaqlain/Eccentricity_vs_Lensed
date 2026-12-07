@@ -5,6 +5,7 @@ channels:
 dependencies:
   - python=3.11
   - pip
+  - setuptools<81
   - gcc_linux-64
   - gxx_linux-64
   - gsl
@@ -17,10 +18,9 @@ dependencies:
   - scipy=1.15.3
   - seaborn
   - pip:
-      - --extra-index-url https://download.pytorch.org/whl/cu128
-      - torch==2.7.0+cu128
-      - torchvision==0.22.0+cu128
+      - --extra-index-url https://download.pytorch.org/whl/cu134
+      - torch==2.15.0+cu134
+      - torchvision
       - scikit-learn
       - vit-pytorch
-      - git+https://git.ligo.org/anuj.mishra/gwmat.git@main
       - -e .[all]

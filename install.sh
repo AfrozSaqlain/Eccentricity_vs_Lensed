@@ -10,6 +10,10 @@ echo ">>> Activating environment gwtorch-env"
 eval "$(conda shell.bash hook)"
 conda activate gwtorch-env
 
+# Step 2.1: Install gwmat without build isolation (requires conda's Cython)
+echo ">>> Installing gwmat"
+pip install --no-build-isolation git+https://git.ligo.org/anuj.mishra/gwmat.git@main
+
 # Step 2.5: Go back one directory
 cd .. 
 
